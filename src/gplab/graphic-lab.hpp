@@ -80,6 +80,8 @@ class GraphicLab
         std::vector<vk::raii::Fence> in_flight_fences;
         // Frame in flight data
         std::uint32_t frame_index = 0;
+        // Flag to track whether the window has been resize
+        bool framebuffer_resized = false;
 
         GraphicLab() = default;
 
@@ -97,6 +99,9 @@ class GraphicLab
         void createCommandBuffer();
         void createSyncObjects();
         void reacordCommandBuffer(std::uint32_t image_index);
+        static void framebuffer_resize_callback(GLFWwindow* window, int width, int height);
+        void recreateSwapchain();
+        void cleanupSwapchain();
         void mainLoop();
         void drawFrame();
         void cleanup();

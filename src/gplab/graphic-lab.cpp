@@ -243,6 +243,8 @@ GraphicLab& GraphicLab::getInstance()
 
 void GraphicLab::cleanup()
 {
+    cleanupSwapchain();
+
     glfwDestroyWindow(window);
 
     glfwTerminate();
@@ -253,9 +255,18 @@ void GraphicLab::initWindow()
     glfwInit();
 
     glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API);
-    glfwWindowHint(GLFW_RESIZABLE, GLFW_FALSE);
+    glfwWindowHint(GLFW_RESIZABLE, GLFW_TRUE);
 
     window = glfwCreateWindow(kWindowWidth, kWindowHeight, "Vulkan-lab", nullptr, nullptr);
+    glfwSetWindowUserPointer(window, this);
+    glfwSetFramebufferSizeCallback(window, framebuffer_resize_callback);
+}
+
+void GraphicLab::framebuffer_resize_callback(GLFWwindow* window, [[maybe_unused]] int width,
+                                             [[maybe_unused]] int height)
+{
+    auto* app                = reinterpret_cast<GraphicLab*>(glfwGetWindowUserPointer(window));
+    app->framebuffer_resized = true;
 }
 
 void GraphicLab::initVulkan()
@@ -693,7 +704,9 @@ void GraphicLab::createSyncObjects()
     for (std::size_t i = 0; i < kMaxFramesInFlight; ++i)
     {
         present_complete_semaphores.emplace_back(device, vk::SemaphoreCreateInfo{});
-        in_flight_fences.emplace_back(device, vk::FenceCreateInfo{.flags = vk::FenceCreateFlagBits::eSignaled});
+        in_flight_fences.emplace_back(
+            device,
+            vk::FenceCreateInfo{.flags = vk::FenceCreateFlagBits::eSignaled});
     }
 }
 
@@ -759,6 +772,35 @@ void GraphicLab::reacordCommandBuffer(std::uint32_t image_index)
     command_buffer.end();
 }
 
+void GraphicLab::recreateSwapchain()
+{
+    int width  = 0;
+    int height = 0;
+    glfwGetFramebufferSize(window, &width, &height);
+    while ((width == 0 || height == 0) && !static_cast<bool>(glfwWindowShouldClose(window)))
+    {
+        glfwGetFramebufferSize(window, &width, &height);
+        glfwWaitEvents();
+    }
+    if (static_cast<bool>(glfwWindowShouldClose(window)))
+    {
+        return;
+    }
+
+    device.waitIdle();
+
+    cleanupSwapchain();
+
+    createSwapchain();
+    createImageViews();
+}
+
+void GraphicLab::cleanupSwapchain()
+{
+    swapchain_image_views.clear();
+    swapchain = nullptr;
+}
+
 void GraphicLab::mainLoop()
 {
     std::println("Start Drawing Frame...");
@@ -781,12 +823,23 @@ void GraphicLab::drawFrame()
         throw std::runtime_error("failed to wait for fence!");
     }
 
-    device.resetFences(*in_flight_fences[frame_index]);
-
     auto [result, image_index] =
         swapchain.acquireNextImage(std::numeric_limits<std::uint64_t>::max(),
                                    *present_complete_semaphores[frame_index],
                                    nullptr);
+
+    if (result == vk::Result::eErrorOutOfDateKHR)
+    {
+        recreateSwapchain();
+        return;
+    }
+    if (result != vk::Result::eSuccess && result != vk::Result::eSuboptimalKHR)
+    {
+        throw std::runtime_error("failed to acquire swapchain image!");
+    }
+
+    // Only reset the fence if we are submitting work to avoid deadlock.
+    device.resetFences(*in_flight_fences[frame_index]);
 
     reacordCommandBuffer(image_index);
 
@@ -799,7 +852,7 @@ void GraphicLab::drawFrame()
         .stageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
     };
     vk::CommandBufferSubmitInfo command_buffer_submit_info{
-        .commandBuffer = *command_buffers[frame_index]
+        .commandBuffer = *command_buffers[frame_index],
     };
     vk::SubmitInfo2 submit_info{
         .waitSemaphoreInfoCount   = 1,
@@ -821,6 +874,18 @@ void GraphicLab::drawFrame()
     };
 
     result = queue.presentKHR(present_info_khr);
+
+    if (result == vk::Result::eSuboptimalKHR || result == vk::Result::eErrorOutOfDateKHR)
+    {
+        recreateSwapchain();
+        framebuffer_resized = false;
+    }
+    else
+    {
+        // There are no other success codex than eSuccess; on any error code,
+        // presentKHR already threw an exception.
+        assert(result == vk::Result::eSuccess);
+    }
 
     frame_index = (frame_index + 1) % kMaxFramesInFlight;
 }
